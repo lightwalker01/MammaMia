@@ -11,6 +11,8 @@
 
 See [Docker & CasaOS technical architecture](docs/DOCKER-CASAOS-ARCHITECTURE.md) for the rationale, synchronization rules, image-building pipeline, CasaOS installation, persistent configuration, security notes, troubleshooting, and complete reconstruction steps.
 
+See [Session requirements and execution plan](docs/SESSION-REQUIREMENTS-AND-EXECUTION-PLAN.md) for the original needs, design decisions, implementation milestones, repository protection considerations, and a standalone reconstruction runbook.
+
 ### Self-hosted branding assets
 
 The Docker image bundles the historical pizza icon (provided from an archived copy) and the **original Italian-pattern background recovered by the user**, in an optimized 256×256, 3-color PNG derivative. Build-time patching replaces the Creazilla image URL and Postimg background references **inside the container image only**. The forked upstream application sources remain unchanged. The web UI serves `/icon.png` and `/background.png`; the Stremio manifest advertises a logo URL derived from the incoming request (including the reverse proxy's forwarded host/protocol when present). CasaOS uses the image stored in this fork. For security, configure your reverse proxy to sanitize forwarded headers.

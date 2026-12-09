@@ -66,6 +66,7 @@ jobs:
               raise SystemExit("MANIFEST.version must be a string")
           print(version)
           PY
+          )
 
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Unsupported upstream MANIFEST.version: $VERSION" >&2

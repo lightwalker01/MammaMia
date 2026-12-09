@@ -48,19 +48,24 @@ jobs:
           from pathlib import Path
 
           tree = ast.parse(Path("run.py").read_text(encoding="utf-8"))
-          manifest = None
+          version_node = None
           for node in tree.body:
               if isinstance(node, ast.Assign) and any(
                   isinstance(target, ast.Name) and target.id == "MANIFEST"
                   for target in node.targets
-              ):
-                  manifest = ast.literal_eval(node.value)
+              ) and isinstance(node.value, ast.Dict):
+                  for key, value in zip(node.value.keys, node.value.values):
+                      if key is not None and ast.literal_eval(key) == "version":
+                          version_node = value
+                          break
                   break
-          if not isinstance(manifest, dict) or not isinstance(manifest.get("version"), str):
-              raise SystemExit("Unable to read MANIFEST.version from run.py")
-          print(manifest["version"])
+          if version_node is None:
+              raise SystemExit("Unable to find MANIFEST.version in run.py")
+          version = ast.literal_eval(version_node)
+          if not isinstance(version, str):
+              raise SystemExit("MANIFEST.version must be a string")
+          print(version)
           PY
-          )
 
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Unsupported upstream MANIFEST.version: $VERSION" >&2

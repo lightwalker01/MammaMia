@@ -1,6 +1,6 @@
 # MammaMia — Docker / CasaOS fork technical documentation
 
-> Status: documentation for the `lightwalker01/MammaMia` fork, updated November 15, 2026. This is an **unofficial packaging fork**, not a functional fork. The application code and the add-on concept belong to [UrloMythus/MammaMia](https://github.com/UrloMythus/MammaMia). This document explains how to understand and reconstruct the container distribution; it does not replace runtime testing on the server.
+> Status: documentation for the `lightwalker01/MammaMia` fork, updated December 10, 2026. This is an **unofficial packaging fork**, not a functional fork. The application code and the add-on concept belong to [UrloMythus/MammaMia](https://github.com/UrloMythus/MammaMia). This document explains how to understand and reconstruct the container distribution; it does not replace runtime testing on the server.
 
 ## 1. Goals and scope
 
@@ -91,12 +91,16 @@ The patch deliberately affects presentation and the manifest only; it does not c
 
 ## 7. Upstream synchronization
 
-The `sync-upstream.yml` workflow is scheduled using cron `23 3 * * *` (UTC), and can also be run manually. In essence it performs:
+The sole automated upstream source is [`UrloMythus/MammaMia`](https://github.com/UrloMythus/MammaMia). Other forks are not configured as synchronization sources; potentially useful changes from elsewhere may be evaluated and imported individually, but they do not replace the official upstream.
+
+The `sync-upstream.yml` workflow checks upstream every day using cron `23 3 * * *` (03:23 UTC), and can also be started manually with `workflow_dispatch`. A daily check does **not** imply a daily merge: the workflow integrates changes only when upstream has commits not yet present in the local `main`. If there are no new commits, the branch is left unchanged. The publishing workflow is also triggered by every successful `workflow_run`, including a no-change synchronization check; in that case it may rebuild and republish the same commit, but it reuses the existing version tag and does not consume another counter.
+
+In essence it performs:
 
 ```sh
 git fetch upstream main
 git merge --no-edit upstream/main
-git push origin HEAD:main  # only when there is a new commit
+git push origin HEAD:main  # only when the merge adds commits
 ```
 
 It does not run `git reset --hard` or `git push --force`. If upstream disappears or merging creates a conflict, the workflow fails and leaves the fork's remote `main` untouched. Fork-specific files are not intentionally deleted, although conflicts remain possible if upstream later introduces files at the same paths.
@@ -116,7 +120,25 @@ The previous inherited `sync-build.yml` workflow, which force-reset the branch a
 
 The last trigger matters because a push performed using `GITHUB_TOKEN` does not necessarily start another workflow via `push`. The publishing job has `packages: write`, logs into GHCR with `GITHUB_TOKEN`, uses `docker/build-push-action`, and caches build layers with `type=gha`.
 
-Image tags: `ghcr.io/lightwalker01/mammamia:latest` and `ghcr.io/lightwalker01/mammamia:sha-<12-character-revision>`. A SHA tag allows rollback to a specific version if the registry retains it; the mutable `latest` tag does not automatically update running containers.
+Image tags published on successful builds from `main`:
+
+- `ghcr.io/lightwalker01/mammamia:latest`: mutable pointer to the most recently published image.
+- `ghcr.io/lightwalker01/mammamia:sha-<12-character-revision>`: immutable commit-specific reference, useful for identifying or rolling back to a build while the registry retains it.
+- `ghcr.io/lightwalker01/mammamia:X.Y.Z-lw.N`: versioned release tag, where `X.Y.Z` is read from `MANIFEST.version` in upstream `run.py`, and `N` is the fork revision counter for that upstream version.
+
+The current upstream manifest declares `2.0.0`, so the first versioned image is `2.0.0-lw.0`. The `v2.2.0` text shown in the configuration interface is not used as the Docker version source; the Stremio manifest field is the agreed reference.
+
+Git tags in this repository (for example, `2.0.0-lw.0`) are the source of truth for the counter:
+
+1. The first publication for an upstream version starts at `N=0`.
+2. A new commit on `main` with the same upstream manifest version receives the next available counter.
+3. When the upstream manifest version changes, counting starts at `0` for that new version.
+4. If the same commit is built again, the workflow reuses the version tag already pointing to that commit; it does not consume another counter.
+5. Pull-request builds do not create Git tags or publish images. A manual build from a non-`main` ref publishes the existing `latest` and SHA tags, but does not assign a versioned release tag.
+
+The workflow reads only the `version` value from the `MANIFEST` assignment in `run.py`; it does not evaluate the other manifest fields. It validates the value as `X.Y.Z`, creates and pushes the corresponding lightweight Git tag, then publishes the image. The publishing workflow therefore requires `contents: write` to create repository tags, in addition to `packages: write` for GHCR.
+
+The versioned tag is a Semantic Versioning prerelease identifier (`-lw.N`). WUD-specific detection and comparison behavior is not part of this implementation's acceptance criteria. The mutable `latest` tag does not automatically update already-running containers; CasaOS or an updater must pull and recreate the container.
 
 The workflow publishes to an Internet-accessible registry but never bakes the TMDB API key into the image.
 

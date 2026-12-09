@@ -93,7 +93,7 @@ The patch deliberately affects presentation and the manifest only; it does not c
 
 The sole automated upstream source is [`UrloMythus/MammaMia`](https://github.com/UrloMythus/MammaMia). Other forks are not configured as synchronization sources; potentially useful changes from elsewhere may be evaluated and imported individually, but they do not replace the official upstream.
 
-The `sync-upstream.yml` workflow checks upstream every day using cron `23 3 * * *` (03:23 UTC), and can also be started manually with `workflow_dispatch`. A daily check does **not** imply a daily merge: the workflow integrates changes only when upstream has commits not yet present in the local `main`. If there are no new commits, the branch is left unchanged and no image publication is triggered by the sync workflow.
+The `sync-upstream.yml` workflow checks upstream every day using cron `23 3 * * *` (03:23 UTC), and can also be started manually with `workflow_dispatch`. A daily check does **not** imply a daily merge: the workflow integrates changes only when upstream has commits not yet present in the local `main`. If there are no new commits, the branch is left unchanged. The publishing workflow is also triggered by every successful `workflow_run`, including a no-change synchronization check; in that case it may rebuild and republish the same commit, but it reuses the existing version tag and does not consume another counter.
 
 In essence it performs:
 

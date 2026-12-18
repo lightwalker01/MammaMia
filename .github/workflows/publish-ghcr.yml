@@ -6,13 +6,18 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and republish even if an image for this commit already exists
+        type: boolean
+        default: false
   workflow_run:
     workflows: ["Sync upstream sources"]
     types: [completed]
 
+# Least privilege by default; jobs request only what they need.
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 concurrency:
   group: ghcr-build-${{ github.ref }}
@@ -22,27 +27,73 @@ jobs:
   build:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      publish: ${{ steps.meta.outputs.publish }}
+      skip: ${{ steps.existing.outputs.skip }}
+      revision_full: ${{ steps.meta.outputs.revision_full }}
+      version_tag: ${{ steps.version.outputs.version_tag }}
+      new_tag: ${{ steps.version.outputs.new_tag }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_run' && 'main' || github.ref }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Prepare image metadata and version tag
+      - name: Prepare image metadata
         id: meta
         shell: bash
         run: |
           set -euo pipefail
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "revision=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-
-          # Pull requests build without assigning or publishing a release tag.
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            echo "version_tag=" >> "$GITHUB_OUTPUT"
-            exit 0
+          echo "revision_full=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # Publish only from main; pull requests and other refs build without pushing.
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Build only: event=$GITHUB_EVENT_NAME ref=$GITHUB_REF"
           fi
 
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.meta.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Skip if this commit is already published
+        id: existing
+        shell: bash
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
+          REF: ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.revision }}
+          PUBLISH: ${{ steps.meta.outputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ] && [ "$FORCE" != "true" ] \
+             && docker buildx imagetools inspect "$REF" > /dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "$REF already exists: nothing to publish (use workflow_dispatch with force to rebuild)."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute lw version tag
+        id: version
+        if: steps.meta.outputs.publish == 'true' && steps.existing.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
           VERSION=$(python3 - <<'PY'
           import ast
           from pathlib import Path
@@ -74,12 +125,14 @@ jobs:
           fi
 
           # Git tags are the source of truth for the per-upstream-version counter.
+          # The tag is only computed here; it is pushed by the 'tag' job after the image push succeeds.
           git fetch origin --tags
           PREFIX="${VERSION}-lw."
           EXISTING_TAG=$(git tag --points-at HEAD --list "${PREFIX}*" | sort -V | tail -n 1)
 
           if [ -n "$EXISTING_TAG" ]; then
             VERSION_TAG="$EXISTING_TAG"
+            NEW_TAG=false
           else
             LAST_TAG=$(git tag --list "${PREFIX}*" | sort -V | tail -n 1)
             if [ -z "$LAST_TAG" ]; then
@@ -93,38 +146,50 @@ jobs:
               NEXT_NUMBER=$((LAST_NUMBER + 1))
             fi
             VERSION_TAG="${VERSION}-lw.${NEXT_NUMBER}"
-            git tag "$VERSION_TAG" HEAD
-            git push origin "$VERSION_TAG"
+            NEW_TAG=true
           fi
 
           echo "version_tag=$VERSION_TAG" >> "$GITHUB_OUTPUT"
-          echo "Using image version tag: $VERSION_TAG"
+          echo "new_tag=$NEW_TAG" >> "$GITHUB_OUTPUT"
+          echo "Using image version tag: $VERSION_TAG (new: $NEW_TAG)"
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build (and publish outside pull requests)
+      - name: Build (and publish from main)
+        if: steps.existing.outputs.skip != 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile.ghcr
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ steps.meta.outputs.publish == 'true' }}
           tags: |
             ${{ steps.meta.outputs.image }}:latest
             ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.revision }}
-            ${{ steps.meta.outputs.version_tag != '' && format('{0}:{1}', steps.meta.outputs.image, steps.meta.outputs.version_tag) || '' }}
+            ${{ steps.version.outputs.version_tag != '' && format('{0}:{1}', steps.meta.outputs.image, steps.version.outputs.version_tag) || '' }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.version_tag }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.revision_full }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version_tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  tag:
+    # Create the Git version tag only after the image was pushed successfully.
+    needs: build
+    if: needs.build.outputs.publish == 'true' && needs.build.outputs.skip != 'true' && needs.build.outputs.new_tag == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout published commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.revision_full }}
+
+      - name: Push version tag
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.build.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          git tag "$VERSION_TAG" HEAD
+          git push origin "refs/tags/$VERSION_TAG"

@@ -1,6 +1,6 @@
 # MammaMia — Docker / CasaOS fork technical documentation
 
-> Status: documentation for the `lightwalker01/MammaMia` fork, updated December 10, 2026. This is an **unofficial packaging fork**, not a functional fork. The application code and the add-on concept belong to [UrloMythus/MammaMia](https://github.com/UrloMythus/MammaMia). This document explains how to understand and reconstruct the container distribution; it does not replace runtime testing on the server.
+> Status: documentation for the `lightwalker01/MammaMia` fork, updated December 19, 2026. This is an **unofficial packaging fork**, not a functional fork. The application code and the add-on concept belong to [UrloMythus/MammaMia](https://github.com/UrloMythus/MammaMia). This document explains how to understand and reconstruct the container distribution; it does not replace runtime testing on the server.
 
 ## 1. Goals and scope
 
@@ -28,7 +28,7 @@
 | `README.md` | Notice about the fork's limited purpose and links to the Compose file and this document |
 | `run.py`, `static/*`, `Src/*` | Upstream application sources, kept unchanged in the fork unless upstream itself changes them |
 
-History: PR #1 added Docker and CasaOS packaging; PR #2 introduced locally hosted graphics (pizza icon and background) and the build-time branding patch.
+History: PR #1 added Docker and CasaOS packaging; PR #2 introduced locally hosted graphics (pizza icon and background) and the build-time branding patch; PR #4 introduced `X.Y.Z-lw.N` image versioning. The December 2026 review and its fixes are tracked in [CORRECTIVE-PLAN.md](CORRECTIVE-PLAN.md).
 
 ## 3. Docker design decisions
 
@@ -36,7 +36,8 @@ History: PR #1 added Docker and CasaOS packaging; PR #2 introduced locally hoste
 - `apt-get install --no-install-recommends tesseract-ocr ca-certificates`: the project needs the Tesseract executable; `libtesseract-dev` development headers are not needed at runtime when using `pytesseract`.
 - Install with `pip install -r requirements.txt pytesseract` without a persistent pip cache.
 - Copy `requirements.txt` before the rest of the sources to improve dependency-layer cache reuse.
-- Application port: 8080. The application obtains its listening port from the upstream `config.json` (and can override it using `PORT_ENV` when supported).
+- Application port: 8080. The application reads its listening port from `General.PORT` in `config.json`; the `PORT` environment variable overrides it (internally stored as `PORT_ENV`). If you change the port, change the container port in the Compose file accordingly.
+- `config.json` is read once at startup: restart the container after editing it.
 - The Docker Buildx workflow targets `linux/amd64` only. No ARM64 build is configured.
 - Publishing a new `latest` image to GHCR does **not** update an already-running container. A pull and recreation through CasaOS or a dedicated updater are required.
 
@@ -83,7 +84,7 @@ After `COPY . ./`, `Dockerfile.ghcr` runs `python3 /app/docker-assets/patch_bran
 - `run.py`: add the FastAPI endpoints `/icon.png` and `/background.png` using `FileResponse`.
 - Stremio manifest: set the `logo` field to an absolute URL pointing at the **requesting instance**, built from its protocol/hostname and applicable reverse-proxy forwarding headers. Example values: `http://192.168.1.20:8080/icon.png` or `https://mammamia.example.com/icon.png`.
 - CasaOS still uses the GitHub Raw URL for `docker-assets/pizza.png`.
-- The patch checks significant structural anchors, such as the FastAPI response import, `/configure` route, and manifest function. Incompatible upstream refactoring can make the build fail rather than silently producing an incorrectly patched image.
+- The patch requires every expected anchor: the external icon, background and favicon references in each template, plus the FastAPI response import, `/configure` route, manifest function and default logo in `run.py`. A final check fails the build if any `creazilla` or `postimg` reference survives. Incompatible upstream changes therefore make the build fail rather than silently producing a partially patched image.
 
 **Reverse-proxy trust:** ensure forwarded host and protocol headers are set or sanitized by a trusted reverse proxy, rather than blindly accepting arbitrary values from Internet clients. Stremio can load `/icon.png` only when it can reach the instance; an IP address on a private LAN will not work outside that LAN.
 
@@ -93,7 +94,7 @@ The patch deliberately affects presentation and the manifest only; it does not c
 
 The sole automated upstream source is [`UrloMythus/MammaMia`](https://github.com/UrloMythus/MammaMia). Other forks are not configured as synchronization sources; potentially useful changes from elsewhere may be evaluated and imported individually, but they do not replace the official upstream.
 
-The `sync-upstream.yml` workflow checks upstream every day using cron `23 3 * * *` (03:23 UTC), and can also be started manually with `workflow_dispatch`. A daily check does **not** imply a daily merge: the workflow integrates changes only when upstream has commits not yet present in the local `main`. If there are no new commits, the branch is left unchanged. The publishing workflow is also triggered by every successful `workflow_run`, including a no-change synchronization check; in that case it may rebuild and republish the same commit, but it reuses the existing version tag and does not consume another counter.
+The `sync-upstream.yml` workflow checks upstream every day using cron `23 3 * * *` (nominally 03:23 UTC; GitHub may delay scheduled runs by several hours), and can also be started manually with `workflow_dispatch`. A daily check does **not** imply a daily merge: the workflow integrates changes only when upstream has commits not yet present in the local `main`. If there are no new commits, the branch is left unchanged. The publishing workflow is also triggered by every successful `workflow_run`, including a no-change synchronization check; in that case it finds that `sha-<revision>` already exists in GHCR and publishes nothing.
 
 In essence it performs:
 
@@ -105,6 +106,8 @@ git push origin HEAD:main  # only when the merge adds commits
 
 It does not run `git reset --hard` or `git push --force`. If upstream disappears or merging creates a conflict, the workflow fails and leaves the fork's remote `main` untouched. Fork-specific files are not intentionally deleted, although conflicts remain possible if upstream later introduces files at the same paths.
 
+**Expected conflict:** upstream still contains `.github/workflows/sync-build.yml` and `.github/workflows/update_domains.yml`, which this fork deleted. If upstream edits either file, the merge stops with a modify/delete conflict. Resolve it in a branch/PR by keeping the files deleted (`git rm` them), then merge. In addition, `GITHUB_TOKEN` cannot push commits that add or change workflow files, so any upstream change under `.github/workflows/` must be integrated manually.
+
 **Backup limitation:** a GitHub fork is not an independent off-site backup. To guard against the fork itself being deleted or removed, periodically run `git clone --mirror` to a separate provider or private backup. If upstream disappears but the fork survives, images can still be built using the copy of the code retained in the fork.
 
 The previous inherited `sync-build.yml` workflow, which force-reset the branch and published to a third party's Docker Hub, and `update_domains.yml` were removed in PR #1. Domain updates can be managed via the container's persistent `config.json`; upstream's `/update` endpoint calls an external service and may modify this file.
@@ -115,15 +118,17 @@ The previous inherited `sync-build.yml` workflow, which force-reset the branch a
 
 - Push to `main`: build and publish the image.
 - Pull request targeting `main`: **build without publishing**, to check dependency installation (no smoke tests are configured).
-- `workflow_dispatch`: manual build and publish.
-- Successful `workflow_run` event after an upstream sync: build and publish the updated branch.
+- `workflow_dispatch`: manual build; publishes only when run on `main`. Optional input `force` rebuilds and republishes a commit that is already published (for example, to pick up base-image security updates).
+- Successful `workflow_run` event after an upstream sync: build and publish `main` if it changed.
 
-The last trigger matters because a push performed using `GITHUB_TOKEN` does not necessarily start another workflow via `push`. The publishing job has `packages: write`, logs into GHCR with `GITHUB_TOKEN`, uses `docker/build-push-action`, and caches build layers with `type=gha`.
+Before building on `main`, the workflow checks whether `sha-<revision>` already exists in GHCR; if so it skips the build (unless `force` is set). This keeps published tags stable: the same commit is not rebuilt and republished every day.
+
+The last trigger matters because a push performed using `GITHUB_TOKEN` does not necessarily start another workflow via `push`. Permissions are least-privilege: `contents: read` by default, `packages: write` for the build job, `contents: write` only for the separate `tag` job. The build job logs into GHCR with `GITHUB_TOKEN`, uses `docker/build-push-action`, and caches build layers with `type=gha`.
 
 Image tags published on successful builds from `main`:
 
 - `ghcr.io/lightwalker01/mammamia:latest`: mutable pointer to the most recently published image.
-- `ghcr.io/lightwalker01/mammamia:sha-<12-character-revision>`: immutable commit-specific reference, useful for identifying or rolling back to a build while the registry retains it.
+- `ghcr.io/lightwalker01/mammamia:sha-<12-character-revision>`: commit-specific reference, not re-published once it exists (unless a forced rebuild is requested), useful for identifying or rolling back to a build while the registry retains it.
 - `ghcr.io/lightwalker01/mammamia:X.Y.Z-lw.N`: versioned release tag, where `X.Y.Z` is read from `MANIFEST.version` in upstream `run.py`, and `N` is the fork revision counter for that upstream version.
 
 The current upstream manifest declares `2.0.0`, so the first versioned image is `2.0.0-lw.0`. The `v2.2.0` text shown in the configuration interface is not used as the Docker version source; the Stremio manifest field is the agreed reference.
@@ -134,9 +139,9 @@ Git tags in this repository (for example, `2.0.0-lw.0`) are the source of truth 
 2. A new commit on `main` with the same upstream manifest version receives the next available counter.
 3. When the upstream manifest version changes, counting starts at `0` for that new version.
 4. If the same commit is built again, the workflow reuses the version tag already pointing to that commit; it does not consume another counter.
-5. Pull-request builds do not create Git tags or publish images. A manual build from a non-`main` ref publishes the existing `latest` and SHA tags, but does not assign a versioned release tag.
+5. Pull-request builds and manual builds from a non-`main` ref build the image without publishing it and without creating Git tags.
 
-The workflow reads only the `version` value from the `MANIFEST` assignment in `run.py`; it does not evaluate the other manifest fields. It validates the value as `X.Y.Z`, creates and pushes the corresponding lightweight Git tag, then publishes the image. The publishing workflow therefore requires `contents: write` to create repository tags, in addition to `packages: write` for GHCR.
+The workflow reads only the `version` value from the `MANIFEST` assignment in `run.py`; it does not evaluate the other manifest fields. It validates the value as `X.Y.Z` and computes the tag; the image is published first, and only after a successful push does the separate `tag` job create and push the lightweight Git tag. A failed build therefore leaves no orphan Git tag.
 
 The versioned tag is a Semantic Versioning prerelease identifier (`-lw.N`). WUD-specific detection and comparison behavior is not part of this implementation's acceptance criteria. The mutable `latest` tag does not automatically update already-running containers; CasaOS or an updater must pull and recreate the container.
 
@@ -144,14 +149,14 @@ The workflow publishes to an Internet-accessible registry but never bakes the TM
 
 ## 9. Rebuilding the entire setup from scratch
 
-Prerequisites: a GitHub account with the fork/source history, enabled GitHub Actions, `contents: write` permissions for synchronization and `packages: write` for GHCR, a `linux/amd64` CasaOS host running Docker, and a TMDB API key.
+Prerequisites: a GitHub account with the fork/source history, enabled GitHub Actions, `contents: write` permissions for synchronization and version tags and `packages: write` for GHCR, a `linux/amd64` CasaOS host running Docker, and a TMDB API key.
 
 1. Fork `UrloMythus/MammaMia`, or restore the source and Git history from a backup.
 2. Add all packaging files listed in section 2, copying them from this fork or its commits. Do not permanently rewrite the upstream `run.py` or `static/` files.
 3. Enable GitHub Actions. Trigger the publish workflow on `main`; check that the Actions build succeeds and creates a GHCR package.
 4. Make the package public if CasaOS will perform anonymous pulls.
 5. Import `compose.casaos.yml` into CasaOS, set a real `TMDB_KEY` value, and confirm host port 8080 is available. Change the **published** host port if required.
-6. Start the container and check `/configure`, `/icon.png`, `/background.png`, and `/manifest.json` (the latter may redirect to a parameterized manifest).
+6. Start the container and check `/configure`, `/icon.png`, `/background.png`, and the manifest URL generated by `/configure` (`/<base64-config>/manifest.json`). Do not use the bare `/manifest.json`: upstream currently answers it with HTTP 500 (see section 11).
 7. Verify that `/DATA/AppData/mammamia/config.json` was created automatically; back it up.
 8. After future image updates, pull the new image and recreate the container while preserving the bind mount. Use the CasaOS UI or run `docker compose pull && docker compose up -d` from the directory holding the applicable Compose file.
 
@@ -161,15 +166,17 @@ Prerequisites: a GitHub account with the fork/source history, enabled GitHub Act
 docker ps --filter name=mammamia
 docker logs --tail=100 mammamia
 docker inspect mammamia --format '{{ .Config.Image }}'
-curl -I http://YOUR_SERVER_IP:8080/icon.png
-curl -I http://YOUR_SERVER_IP:8080/background.png
+curl -s -o /dev/null -w '%{http_code} %{content_type}\n' http://YOUR_SERVER_IP:8080/icon.png
+curl -s -o /dev/null -w '%{http_code} %{content_type}\n' http://YOUR_SERVER_IP:8080/background.png
 ```
 
-`curl -I` sends an HTTP HEAD request. If a FastAPI endpoint only accepts GET, it might return 405; in that case use `curl -o /dev/null -w '%{http_code}' http://YOUR_SERVER_IP:8080/icon.png` instead. Follow redirects when checking the manifest.
+Use GET requests as above: these FastAPI routes do not accept HEAD, so `curl -I` always returns 405.
 
 - **CasaOS icon is missing:** verify the GitHub Raw URL and CasaOS UI cache. Refreshing or reimporting Compose metadata, or clearing the relevant cache, may be required.
 - **Web icon is missing:** request `/icon.png` in a client browser and inspect the browser's network errors; also check that the running container uses the updated image.
 - **Configuration is missing:** inspect bind-mount permissions and the entrypoint logs.
+- **Configuration edits have no effect:** restart the container; `config.json` is read only at startup.
+- **Live TV or Realtime catalog disappeared:** restart the container (upstream issue, see section 11).
 - **Synchronization fails:** review the GitHub Actions log and resolve any fork-side merge conflict manually, without rewriting history.
 - **Build fails:** examine changed upstream file layout, updated Python dependencies, and changes to the branding script's anchor text.
 - **Manifest contains the wrong URL:** inspect Host, `X-Forwarded-Proto`, `X-Forwarded-Host`, and the reverse-proxy setup.
@@ -182,6 +189,7 @@ curl -I http://YOUR_SERVER_IP:8080/background.png
 - If the service must be accessible from the Internet, use a correctly configured HTTPS reverse proxy. Assess the security implications of the upstream `/update` endpoint before exposing it publicly.
 - Automatically building upstream commits requires trust in maintainers and dependencies. Updates can change behavior or break functionality. Monitor GitHub Actions results and keep SHA-tagged images for rollback.
 - Verify the original asset licenses before redistributing images retrieved from archives. Their presence in upstream or on Wayback Machine does not prove that redistribution is permitted.
+- Known upstream issues, documented but not patched by this fork: (1) the bare `/manifest.json` redirects to a non-base64 configuration and returns HTTP 500; (2) `addon_manifest` uses a shallow `MANIFEST.copy()`, so a single manifest request without Live TV or Realtime removes those catalogs for every later request until the container restarts.
 - CI compiles the image but does not launch it. Smoke testing was intentionally excluded: the owner performs manual verification on CasaOS.
 
 ## 12. References
@@ -191,5 +199,7 @@ curl -I http://YOUR_SERVER_IP:8080/background.png
 - [GHCR packages](https://github.com/lightwalker01?tab=packages)
 - [PR #1](https://github.com/lightwalker01/MammaMia/pull/1) — Docker/CasaOS infrastructure
 - [PR #2](https://github.com/lightwalker01/MammaMia/pull/2) — locally hosted graphics
+- [PR #4](https://github.com/lightwalker01/MammaMia/pull/4) — `X.Y.Z-lw.N` image versioning
+- [Corrective plan (December 2026)](CORRECTIVE-PLAN.md)
 - [CasaOS AppManagement source](https://github.com/IceWhaleTech/CasaOS-AppManagement)
 - [Docker Compose file reference](https://docs.docker.com/reference/compose-file/)
